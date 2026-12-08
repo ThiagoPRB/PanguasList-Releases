@@ -18,7 +18,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - name: Validar Release e APKs (Storage Manager v4)
+      - name: Validar Release, APKs e manifesto (Estabilidade v5)
         env:
           GH_TOKEN: ${{ github.token }}
           SIGNER: ${{ vars.APK_SIGNER_SHA256 }}
@@ -53,7 +53,7 @@ jobs:
           expected = os.environ['SIGNER'].replace(':','').strip().lower()
           if not re.fullmatch(r'[0-9a-f]{64}',expected):
               raise SystemExit('Configure APK_SIGNER_SHA256 nas variáveis do repositório.')
-          print('PANGUAS_STORAGE_V4 - universal + APKs por ABI')
+          print('PANGUAS_STABILITY_V5 - universal + APKs por ABI')
           print(f'Android build-tools: {tools.name}')
           # Build-tools antigos usam "Signer #1 certificate ...".
           # Build-tools 37 usa "V2 Signer: certificate ..." (por esquema).
@@ -126,9 +126,29 @@ jobs:
               else:
                   variants[allowed[asset['name']]] = info
           if len(builds) != 1 or universal is None:
-              raise SystemExit('Todos os APKs precisam ter exatamente o mesmo versionCode; use --target-platform sem --split-per-abi.')
+              raise SystemExit('Todos os APKs precisam ter exatamente o mesmo versionCode; use force-version-code-ignoring-abi=true com --split-per-abi.')
           notes = (release.get('body') or 'Nova versão do PanguasList.').strip()[:12000]
           metadata = dict(version=version,buildNumber=builds.pop(),**universal,apkVariants=variants,changelog=notes,releaseId=release['id'],assets=asset_refs)
+          # Manifest is created locally only after all APK checks pass. Validate
+          # against the actual downloaded signed APKs before publishing Firestore.
+          manifest_name = 'panguas-update.json'
+          manifests = [a for a in release['assets'] if a['name'] == manifest_name]
+          if tuple(map(int, version.split('.'))) >= (1, 4, 4) or manifests:
+              if len(manifests) != 1:
+                  raise SystemExit('Anexe panguas-update.json gerado pelo script junto com os APKs.')
+              asset = manifests[0]
+              if asset['state'] != 'uploaded' or not 0 < asset['size'] <= 65536 or asset['browser_download_url'] != f'https://github.com/{repo}/releases/download/{tag}/{manifest_name}':
+                  raise SystemExit('Manifesto inválido.')
+              path = pathlib.Path(os.environ['RUNNER_TEMP']) / manifest_name
+              subprocess.run(['gh','release','download',tag,'--repo',repo,'--pattern',manifest_name,'--output',str(path)],check=True)
+              if path.stat().st_size != asset['size']:
+                  raise SystemExit('Tamanho do manifesto divergente.')
+              manifest = json.loads(path.read_text(encoding='utf-8'))
+              expected_manifest = dict(schema=1,version=version,buildNumber=metadata['buildNumber'],universal=universal,apkVariants=variants)
+              if manifest != expected_manifest:
+                  raise SystemExit('Manifesto divergente dos APKs validados. Gere novamente antes de publicar.')
+              metadata['manifestRef'] = dict(id=asset['id'],name=manifest_name,size=asset['size'])
+              print('Manifesto alternativo validado.')
           (pathlib.Path(os.environ['RUNNER_TEMP'])/'panguas-release.json').write_text(json.dumps(metadata),encoding='utf-8')
           PY
 
@@ -159,6 +179,8 @@ jobs:
           latest = json.loads(subprocess.check_output(['gh','api',f'repos/{repo}/releases/latest'],text=True))
           if latest['id'] != meta['releaseId'] or sorted((a['id'],a['name'],a['size']) for a in latest['assets'] if a['state']=='uploaded' and a['name'].lower().endswith('.apk')) != sorted((a['id'],a['name'],a['size']) for a in meta['assets']):
               raise SystemExit('A Release ou o APK mudou durante a validação. Execute novamente.')
+          if 'manifestRef' in meta and not any(a['state']=='uploaded' and all(a[k]==v for k,v in meta['manifestRef'].items()) for a in latest['assets']):
+              raise SystemExit('Manifesto mudou durante a validação. Execute novamente.')
           url = 'https://firestore.googleapis.com/v1/projects/meusanimes-8607e/databases/(default)/documents/app_config/update'
           headers = {'Authorization':'Bearer '+os.environ['ACCESS_TOKEN'],'Content-Type':'application/json'}
           def request(method, address, body=None):
