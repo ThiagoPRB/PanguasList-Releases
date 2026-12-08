@@ -58,10 +58,19 @@ jobs:
           expected = os.environ['SIGNER'].replace(':','').strip().lower()
           if not re.fullmatch(r'[0-9a-f]{64}',expected):
               raise SystemExit('Configure APK_SIGNER_SHA256 nas variáveis do repositório.')
-          verified = run(str(tools/'apksigner'),'verify','--print-certs',str(apk))
-          signers = re.findall(r'^Signer #\d+ certificate SHA-256 digest:\s*([0-9a-fA-F]+)\s*$',verified,re.M)
-          if [s.lower() for s in signers] != [expected]:
-              raise SystemExit('Assinatura do APK não corresponde à chave release autorizada.')
+          print(f'Android build-tools: {tools.name}')
+          verified = run(str(tools/'apksigner'),'verify','--verbose','--print-certs',str(apk))
+          signers = []
+          for line in verified.splitlines():
+              if 'sha-256' in line.lower() or 'number of signers' in line.lower():
+                  print(line)
+              match_signer = re.fullmatch(r'\s*Signer\s+#(\d+)\s+certificate\s+SHA-256\s+digest:\s*([0-9a-fA-F:]+)\s*',line,re.I)
+              if match_signer:
+                  signers.append((int(match_signer[1]),match_signer[2].replace(':','').lower()))
+          print('Certificado esperado:', expected)
+          print('Certificados encontrados:', signers)
+          if signers != [(1,expected)]:
+              raise SystemExit('Assinatura do APK não corresponde à chave release autorizada ou formato não reconhecido.')
           badging = run(str(tools/'aapt'),'dump','badging',str(apk))
           match = re.search(r"^package: name='([^']+)' versionCode='([0-9]+)' versionName='([^']+)'",badging,re.M)
           if not match or match[1] != 'com.example.meusanimes' or match[3] != version:
