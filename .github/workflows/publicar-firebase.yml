@@ -18,7 +18,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - name: Validar Release e APK (v3 - Build Tools 37)
+      - name: Validar Release e APKs (Storage Manager v4)
         env:
           GH_TOKEN: ${{ github.token }}
           SIGNER: ${{ vars.APK_SIGNER_SHA256 }}
@@ -26,7 +26,7 @@ jobs:
         run: |
           set -euo pipefail
           python3 - <<'PY'
-          import hashlib, json, os, pathlib, re, subprocess
+          import hashlib, json, os, pathlib, re, subprocess, zipfile
           def run(*args):
               return subprocess.check_output(args, text=True)
           repo = os.environ['GITHUB_REPOSITORY']
@@ -39,17 +39,12 @@ jobs:
               raise SystemExit('Use uma Release estável com tag vX.Y.Z.')
           version = tag[1:]
           name = f'PanguasList-{tag}.apk'
+          abis = ('arm64-v8a', 'armeabi-v7a', 'x86_64')
+          allowed = {name: None, **{f'PanguasList-{tag}-{abi}.apk': abi for abi in abis}}
           assets = [a for a in release['assets'] if a['name'].lower().endswith('.apk')]
-          if len(assets) != 1 or assets[0]['name'] != name or assets[0]['state'] != 'uploaded':
-              raise SystemExit(f'Anexe exatamente um APK chamado {name}.')
-          asset = assets[0]
-          url = f'https://github.com/{repo}/releases/download/{tag}/{name}'
-          if asset['browser_download_url'] != url or not 0 < asset['size'] <= 500*1024*1024:
-              raise SystemExit('URL ou tamanho do APK inválido.')
-          apk = pathlib.Path(os.environ['RUNNER_TEMP']) / name
-          subprocess.run(['gh','release','download',tag,'--repo',repo,'--pattern',name,'--output',str(apk)],check=True)
-          if apk.stat().st_size != asset['size']:
-              raise SystemExit('Tamanho do APK não corresponde ao publicado.')
+          names = [a['name'] for a in assets]
+          if name not in names or len(names) != len(set(names)) or any(n not in allowed for n in names):
+              raise SystemExit(f'Anexe {name} (universal) e, opcionalmente, APKs com sufixo de ABI autorizado.')
           sdk = pathlib.Path(os.environ['ANDROID_HOME']) / 'build-tools'
           candidates = [p for p in sdk.iterdir() if (p/'apksigner').is_file() and (p/'aapt').is_file() and re.fullmatch(r'\d+\.\d+\.\d+',p.name)]
           if not candidates:
@@ -58,9 +53,8 @@ jobs:
           expected = os.environ['SIGNER'].replace(':','').strip().lower()
           if not re.fullmatch(r'[0-9a-f]{64}',expected):
               raise SystemExit('Configure APK_SIGNER_SHA256 nas variáveis do repositório.')
-          print('PANGUAS_VALIDACAO_V3 - suporte a certificados V2/V3')
+          print('PANGUAS_STORAGE_V4 - universal + APKs por ABI')
           print(f'Android build-tools: {tools.name}')
-          verified = run(str(tools/'apksigner'),'verify','--verbose','--print-certs',str(apk))
           # Build-tools antigos usam "Signer #1 certificate ...".
           # Build-tools 37 usa "V2 Signer: certificate ..." (por esquema).
           def validate_signers(verified, expected):
@@ -90,20 +84,52 @@ jobs:
                   index != 1 or digest != expected for index, digest in signers
               ):
                   raise SystemExit('Assinatura do APK não corresponde à chave release autorizada ou formato não reconhecido.')
-          validate_signers(verified, expected)
-          badging = run(str(tools/'aapt'),'dump','badging',str(apk))
-          match = re.search(r"^package: name='([^']+)' versionCode='([0-9]+)' versionName='([^']+)'",badging,re.M)
-          if not match or match[1] != 'com.example.meusanimes' or match[3] != version:
-              raise SystemExit('Identificador ou versão do APK incompatível com a Release.')
-          build = int(match[2])
-          if not 0 < build <= 2100000000:
-              raise SystemExit('versionCode inválido.')
-          with apk.open('rb') as f:
-              digest = hashlib.file_digest(f,'sha256').hexdigest()
+          def validate_asset(asset):
+              filename = asset['name']
+              abi = allowed[filename]
+              url = f'https://github.com/{repo}/releases/download/{tag}/{filename}'
+              if asset['state'] != 'uploaded' or asset['browser_download_url'] != url or not 0 < asset['size'] <= 500*1024*1024:
+                  raise SystemExit('URL, estado ou tamanho do APK inválido: ' + filename)
+              apk = pathlib.Path(os.environ['RUNNER_TEMP']) / filename
+              subprocess.run(['gh','release','download',tag,'--repo',repo,'--pattern',filename,'--output',str(apk)],check=True)
+              if apk.stat().st_size != asset['size']:
+                  raise SystemExit('Tamanho do APK não corresponde ao publicado.')
+              verified = run(str(tools/'apksigner'),'verify','--verbose','--print-certs',str(apk))
+              validate_signers(verified, expected)
+              badging = run(str(tools/'aapt'),'dump','badging',str(apk))
+              match = re.search(r"^package: name='([^']+)' versionCode='([0-9]+)' versionName='([^']+)'",badging,re.M)
+              if not match or match[1] != 'com.example.meusanimes' or match[3] != version:
+                  raise SystemExit('Identificador ou versão do APK incompatível com a Release.')
+              build = int(match[2])
+              if not 0 < build <= 2100000000:
+                  raise SystemExit('versionCode inválido.')
+              with zipfile.ZipFile(apk) as archive:
+                  entries = archive.namelist()
+                  native = {p.split('/')[1] for p in entries if re.fullmatch(r'lib/[^/]+/[^/]+\.so',p)}
+                  flutter = {p.split('/')[1] for p in entries if re.fullmatch(r'lib/[^/]+/libflutter\.so',p)}
+                  app = {p.split('/')[1] for p in entries if re.fullmatch(r'lib/[^/]+/libapp\.so',p)}
+              required = {abi} if abi else set(abis)
+              if not required <= flutter or not required <= app or (abi and native != required):
+                  raise SystemExit(f'Arquiteturas incompatíveis em {filename}: {native}')
+              with apk.open('rb') as f:
+                  digest = hashlib.file_digest(f,'sha256').hexdigest()
+              print(f'APK validado: {filename}, {version}+{build}, SHA-256: {digest}')
+              return build, dict(downloadUrl=url,sha256=digest,sizeBytes=asset['size']), dict(id=asset['id'],name=filename,size=asset['size'])
+          builds, variants, asset_refs = set(), {}, []
+          universal = None
+          for asset in assets:
+              build, info, ref = validate_asset(asset)
+              builds.add(build)
+              asset_refs.append(ref)
+              if allowed[asset['name']] is None:
+                  universal = info
+              else:
+                  variants[allowed[asset['name']]] = info
+          if len(builds) != 1 or universal is None:
+              raise SystemExit('Todos os APKs precisam ter exatamente o mesmo versionCode; use --target-platform sem --split-per-abi.')
           notes = (release.get('body') or 'Nova versão do PanguasList.').strip()[:12000]
-          metadata = dict(version=version,buildNumber=build,downloadUrl=url,sha256=digest,changelog=notes,releaseId=release['id'],assetId=asset['id'])
+          metadata = dict(version=version,buildNumber=builds.pop(),**universal,apkVariants=variants,changelog=notes,releaseId=release['id'],assets=asset_refs)
           (pathlib.Path(os.environ['RUNNER_TEMP'])/'panguas-release.json').write_text(json.dumps(metadata),encoding='utf-8')
-          print(f'APK validado: {version}+{build}, SHA-256: {digest}')
           PY
 
       - name: Autenticar no Google Cloud sem chave privada
@@ -131,7 +157,7 @@ jobs:
           meta = json.loads((pathlib.Path(os.environ['RUNNER_TEMP'])/'panguas-release.json').read_text())
           repo = os.environ['GITHUB_REPOSITORY']
           latest = json.loads(subprocess.check_output(['gh','api',f'repos/{repo}/releases/latest'],text=True))
-          if latest['id'] != meta['releaseId'] or not any(a['id']==meta['assetId'] and a['state']=='uploaded' for a in latest['assets']):
+          if latest['id'] != meta['releaseId'] or sorted((a['id'],a['name'],a['size']) for a in latest['assets'] if a['state']=='uploaded' and a['name'].lower().endswith('.apk')) != sorted((a['id'],a['name'],a['size']) for a in meta['assets']):
               raise SystemExit('A Release ou o APK mudou durante a validação. Execute novamente.')
           url = 'https://firestore.googleapis.com/v1/projects/meusanimes-8607e/databases/(default)/documents/app_config/update'
           headers = {'Authorization':'Bearer '+os.environ['ACCESS_TOKEN'],'Content-Type':'application/json'}
@@ -152,8 +178,9 @@ jobs:
           build = meta['buildNumber']
           if current > build:
               raise SystemExit('Build inferior ao publicado: downgrade recusado.')
+          variant_fields = {abi: {'mapValue': {'fields': {'downloadUrl': s(v['downloadUrl']), 'sha256': s(v['sha256']), 'sizeBytes': n(v['sizeBytes'])}}} for abi,v in meta['apkVariants'].items()}
           if current == build:
-              if all(old.get(k,{}).get('stringValue') == meta[k] for k in ('version','sha256','downloadUrl')):
+              if all(old.get(k,{}).get('stringValue') == meta[k] for k in ('version','sha256','downloadUrl')) and old.get('apkVariants',{}).get('mapValue',{}).get('fields',{}) == variant_fields:
                   print('Esta versão já está cadastrada. Nenhum campo alterado.')
                   raise SystemExit(0)
               raise SystemExit('Build já utilizado com dados diferentes. Aumente o +número no pubspec.yaml.')
@@ -170,7 +197,7 @@ jobs:
               add_history(fields.get('version',{}).get('stringValue',''),fields.get('changelog',{}).get('stringValue',''))
               if len(history)>=10: break
           fields = {k:s(meta[k]) for k in ('version','downloadUrl','sha256','changelog')}
-          fields.update(buildNumber=n(build),minBuildNumber=n(0),forceUpdate=b(False),enabled=b(True),history={'arrayValue':{'values':history[:10]}})
+          fields.update(buildNumber=n(build),minBuildNumber=n(0),forceUpdate=b(False),enabled=b(True),sizeBytes=n(meta['sizeBytes']),apkVariants={'mapValue':{'fields':variant_fields}},history={'arrayValue':{'values':history[:10]}})
           query = [('updateMask.fieldPaths',k) for k in fields]+[('currentDocument.updateTime',doc['updateTime'])]
           request('PATCH',url+'?'+urllib.parse.urlencode(query),{'fields':fields})
           print(f"Firebase atualizado: {meta['version']}+{build} (opcional).")
