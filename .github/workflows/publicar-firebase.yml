@@ -1,0 +1,148 @@
+name: Publicar atualização no Firebase
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: panguas-firebase-release
+  cancel-in-progress: false
+
+jobs:
+  publicar:
+    if: github.repository == 'ThiagoPRB/PanguasList-Releases' && (github.event_name == 'release' || github.ref == 'refs/heads/main')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Validar Release e APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SIGNER: ${{ vars.APK_SIGNER_SHA256 }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib, re, subprocess
+          def run(*args):
+              return subprocess.check_output(args, text=True)
+          repo = os.environ['GITHUB_REPOSITORY']
+          release = json.loads(run('gh', 'api', f'repos/{repo}/releases/latest'))
+          event = json.loads(pathlib.Path(os.environ['GITHUB_EVENT_PATH']).read_text())
+          if os.environ['GITHUB_EVENT_NAME'] == 'release' and event['release']['id'] != release['id']:
+              raise SystemExit('Esta Release não é a última versão estável. Nada publicado.')
+          tag = release['tag_name']
+          if release['draft'] or release['prerelease'] or not re.fullmatch(r'v[0-9]+\.[0-9]+\.[0-9]+', tag):
+              raise SystemExit('Use uma Release estável com tag vX.Y.Z.')
+          version = tag[1:]
+          name = f'PanguasList-{tag}.apk'
+          assets = [a for a in release['assets'] if a['name'].lower().endswith('.apk')]
+          if len(assets) != 1 or assets[0]['name'] != name or assets[0]['state'] != 'uploaded':
+              raise SystemExit(f'Anexe exatamente um APK chamado {name}.')
+          asset = assets[0]
+          url = f'https://github.com/{repo}/releases/download/{tag}/{name}'
+          if asset['browser_download_url'] != url or not 0 < asset['size'] <= 500*1024*1024:
+              raise SystemExit('URL ou tamanho do APK inválido.')
+          apk = pathlib.Path(os.environ['RUNNER_TEMP']) / name
+          subprocess.run(['gh','release','download',tag,'--repo',repo,'--pattern',name,'--output',str(apk)],check=True)
+          if apk.stat().st_size != asset['size']:
+              raise SystemExit('Tamanho do APK não corresponde ao publicado.')
+          sdk = pathlib.Path(os.environ['ANDROID_HOME']) / 'build-tools'
+          candidates = [p for p in sdk.iterdir() if (p/'apksigner').is_file() and (p/'aapt').is_file() and re.fullmatch(r'\d+\.\d+\.\d+',p.name)]
+          if not candidates:
+              raise SystemExit('Android build-tools não encontrado no runner.')
+          tools = max(candidates,key=lambda p:tuple(map(int,p.name.split('.'))))
+          expected = os.environ['SIGNER'].replace(':','').strip().lower()
+          if not re.fullmatch(r'[0-9a-f]{64}',expected):
+              raise SystemExit('Configure APK_SIGNER_SHA256 nas variáveis do repositório.')
+          verified = run(str(tools/'apksigner'),'verify','--print-certs',str(apk))
+          signers = re.findall(r'^Signer #\d+ certificate SHA-256 digest:\s*([0-9a-fA-F]+)\s*$',verified,re.M)
+          if [s.lower() for s in signers] != [expected]:
+              raise SystemExit('Assinatura do APK não corresponde à chave release autorizada.')
+          badging = run(str(tools/'aapt'),'dump','badging',str(apk))
+          match = re.search(r"^package: name='([^']+)' versionCode='([0-9]+)' versionName='([^']+)'",badging,re.M)
+          if not match or match[1] != 'com.example.meusanimes' or match[3] != version:
+              raise SystemExit('Identificador ou versão do APK incompatível com a Release.')
+          build = int(match[2])
+          if not 0 < build <= 2100000000:
+              raise SystemExit('versionCode inválido.')
+          with apk.open('rb') as f:
+              digest = hashlib.file_digest(f,'sha256').hexdigest()
+          notes = (release.get('body') or 'Nova versão do PanguasList.').strip()[:12000]
+          metadata = dict(version=version,buildNumber=build,downloadUrl=url,sha256=digest,changelog=notes,releaseId=release['id'],assetId=asset['id'])
+          (pathlib.Path(os.environ['RUNNER_TEMP'])/'panguas-release.json').write_text(json.dumps(metadata),encoding='utf-8')
+          print(f'APK validado: {version}+{build}, SHA-256: {digest}')
+          PY
+
+      - name: Autenticar no Google Cloud sem chave privada
+        id: auth
+        uses: google-github-actions/auth@v3
+        with:
+          project_id: meusanimes-8607e
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: panguas-release-bot@meusanimes-8607e.iam.gserviceaccount.com
+          token_format: access_token
+          access_token_lifetime: 600s
+          access_token_scopes: https://www.googleapis.com/auth/datastore
+          create_credentials_file: false
+          export_environment_variables: false
+
+      - name: Atualizar documento do Firestore
+        env:
+          ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, pathlib, subprocess, urllib.request, urllib.parse, urllib.error
+          meta = json.loads((pathlib.Path(os.environ['RUNNER_TEMP'])/'panguas-release.json').read_text())
+          repo = os.environ['GITHUB_REPOSITORY']
+          latest = json.loads(subprocess.check_output(['gh','api',f'repos/{repo}/releases/latest'],text=True))
+          if latest['id'] != meta['releaseId'] or not any(a['id']==meta['assetId'] and a['state']=='uploaded' for a in latest['assets']):
+              raise SystemExit('A Release ou o APK mudou durante a validação. Execute novamente.')
+          url = 'https://firestore.googleapis.com/v1/projects/meusanimes-8607e/databases/(default)/documents/app_config/update'
+          headers = {'Authorization':'Bearer '+os.environ['ACCESS_TOKEN'],'Content-Type':'application/json'}
+          def request(method, address, body=None):
+              data = None if body is None else json.dumps(body).encode()
+              req = urllib.request.Request(address,data=data,headers=headers,method=method)
+              try:
+                  with urllib.request.urlopen(req,timeout=30) as r:
+                      return json.load(r)
+              except urllib.error.HTTPError as e:
+                  raise SystemExit(f'Firestore HTTP {e.code}: {e.read().decode()[:1000]}')
+          def s(v): return {'stringValue':v}
+          def n(v): return {'integerValue':str(v)}
+          def b(v): return {'booleanValue':v}
+          doc = request('GET',url)
+          old = doc.get('fields',{})
+          current = int(old.get('buildNumber',{}).get('integerValue','0'))
+          build = meta['buildNumber']
+          if current > build:
+              raise SystemExit('Build inferior ao publicado: downgrade recusado.')
+          if current == build:
+              if all(old.get(k,{}).get('stringValue') == meta[k] for k in ('version','sha256','downloadUrl')):
+                  print('Esta versão já está cadastrada. Nenhum campo alterado.')
+                  raise SystemExit(0)
+              raise SystemExit('Build já utilizado com dados diferentes. Aumente o +número no pubspec.yaml.')
+          history = []
+          old_version = old.get('version',{}).get('stringValue','')
+          old_notes = old.get('changelog',{}).get('stringValue','')
+          def add_history(version,notes):
+              if isinstance(version,str) and version and version != meta['version'] and not any(x['mapValue']['fields']['version']['stringValue']==version for x in history):
+                  history.append({'mapValue':{'fields':{'version':s(version[:100]),'changelog':s(notes[:12000])}}})
+          if current > 0 and old.get('sha256',{}).get('stringValue'):
+              add_history(old_version,old_notes)
+          for entry in old.get('history',{}).get('arrayValue',{}).get('values',[]):
+              fields = entry.get('mapValue',{}).get('fields',{})
+              add_history(fields.get('version',{}).get('stringValue',''),fields.get('changelog',{}).get('stringValue',''))
+              if len(history)>=10: break
+          fields = {k:s(meta[k]) for k in ('version','downloadUrl','sha256','changelog')}
+          fields.update(buildNumber=n(build),minBuildNumber=n(0),forceUpdate=b(False),enabled=b(True),history={'arrayValue':{'values':history[:10]}})
+          query = [('updateMask.fieldPaths',k) for k in fields]+[('currentDocument.updateTime',doc['updateTime'])]
+          request('PATCH',url+'?'+urllib.parse.urlencode(query),{'fields':fields})
+          print(f"Firebase atualizado: {meta['version']}+{build} (opcional).")
+          PY
